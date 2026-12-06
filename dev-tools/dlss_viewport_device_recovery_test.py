@@ -193,6 +193,31 @@ class ViewportDeviceRecoveryTest(unittest.TestCase):
         self.assertEqual(self.native.GetOpenCLDeviceDescs.call_count, 3)
         self.assertEqual(self.worker.configure_dlss.call_count, 2)
 
+    def test_native_enumeration_error_recovers_without_reconfiguring_on_each_draw(self):
+        enumerate_devices = self.native.GetOpenCLDeviceDescs
+        enumerate_devices.side_effect = RuntimeError('driver is starting')
+        self.draw()
+        options, reason = self.worker._dlss_signature
+        self.assertIsNone(options)
+        self.assertIn('driver is starting', reason)
+
+        # A second driver error and then an empty list are both still waiting.
+        enumerate_devices.side_effect = RuntimeError('device is not ready')
+        for self.now in (.1, .99, 1., 1.9):
+            self.draw()
+        enumerate_devices.side_effect = None
+        self.now = 2.
+        self.draw()
+        self.assertEqual(enumerate_devices.call_count, 3)
+        self.assertEqual(self.worker.configure_dlss.call_count, 1)
+
+        self.devices.GetAllUniqueSubNames.return_value = ['opencl.device.0']
+        for self.now in (2.9, 3., 4., 60.):
+            self.draw()
+        self.assertIsInstance(self.worker._dlss_signature[0], self.dlss.DLSSViewportOptions)
+        self.assertEqual(enumerate_devices.call_count, 4)
+        self.assertEqual(self.worker.configure_dlss.call_count, 2)
+
     def run_live_recovery(self, mode, starting, *, redraw=False, guides_active=False):
         class Props(dict):
             def Get(self, key):
