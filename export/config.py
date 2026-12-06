@@ -514,7 +514,7 @@ def convert(exporter, scene, context=None, engine=None):
         return pysuperluxcore.Properties()
 
 
-def _convert_opencl_settings(scene, definitions, is_final_render):
+def _convert_opencl_settings(scene, definitions, is_final_render, selection=None):
     if scene.superluxcore.debug.enabled and scene.superluxcore.debug.use_opencl_cpu:
         # This is a mode for debugging OpenCL problems.
         # If the problem shows up in this mode, it is most
@@ -527,7 +527,7 @@ def _convert_opencl_settings(scene, definitions, is_final_render):
         definitions["opencl.cpu.use"] = False
         definitions["opencl.gpu.use"] = True
         definitions["opencl.devices.select"] = (
-            opencl.devices_to_selection_string()
+            opencl.devices_to_selection_string() if selection is None else selection
         )
 
         # OpenCL CPU (hybrid render) thread settings. Only enabled in final render.
@@ -574,13 +574,17 @@ def convert_viewport_engine(context, scene, definitions, config):
     viewport = scene.superluxcore.viewport
     using_hybridbackforward = utils.using_hybridbackforward_in_viewport(scene)
 
+    bidir = utils.using_bidir_in_viewport(scene)
     device = viewport.device
-    if device == "OCL" and not (
-        utils.luxutils.is_opencl_build() or utils.luxutils.is_cuda_build()
-    ):
-        msg = "Config: SuperLuxCore was built without GPU support, can't use GPU engine in viewport"
-        SuperLuxCoreErrorLog.add_warning(msg)
-        device = "CPU"
+    gpu_selection = None
+    if device == "OCL" and not bidir:
+        devices = scene.superluxcore.devices
+        gpu_selection, reason = devices.viewport_gpu_selection(context, scene)
+        if reason:
+            SuperLuxCoreErrorLog.add_warning(
+                f"Config: {reason}. Using the CPU realtime viewport."
+            )
+            device = "CPU"
 
     _convert_path(
         config, definitions, using_hybridbackforward, device, True, scene
@@ -619,7 +623,7 @@ def convert_viewport_engine(context, scene, definitions, config):
         definitions[prefix + ".fovea.radius"] = viewport.fovea_radius
         definitions[prefix + ".fovea.depthscale"] = viewport.fovea_depthscale
 
-    if utils.using_bidir_in_viewport(scene):
+    if bidir:
         superluxcore_engine = "BIDIRCPU"
         definitions["light.maxdepth"] = config.bidir_light_maxdepth
         definitions["path.maxdepth"] = config.bidir_path_maxdepth
@@ -679,7 +683,7 @@ def convert_viewport_engine(context, scene, definitions, config):
         # per-pass budget stays ~64K samples on any viewport.
         definitions["rtpath.resolutionreduction"] = steady_rr
 
-        _convert_opencl_settings(scene, definitions, using_hybridbackforward)
+        _convert_opencl_settings(scene, definitions, using_hybridbackforward, gpu_selection)
 
         if viewport.get_denoiser(context) == "DLSS":
             from ..engine.dlss_viewport import producer_available
