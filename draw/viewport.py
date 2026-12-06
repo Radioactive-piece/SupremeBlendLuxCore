@@ -648,7 +648,7 @@ class FrameBuffer:
         self, superluxcore_session, engine=None, execute_imagepipeline=True
     ):
         """Non-blocking readback driver for view_draw: consumes a finished
-        read, otherwise starts a new one. Reads run at 20 Hz for a short
+        read, otherwise starts a new one. Reads run at ~30 Hz for a short
         window after each edit (fast first frame), then at 10 Hz."""
         if self.consume_async_update(superluxcore_session, engine):
             return True
@@ -739,7 +739,7 @@ class FrameBuffer:
         # texture was never explicitly freed).
         if getattr(self, "_pixels_dirty", True) or getattr(self, "_texture", None) is None:
             texture_data = self.buffer
-            if high_precision and not self._transparent:
+            if high_precision and not self._transparent and self._last_pixels is not None:
                 rgba = np.empty((self._height, self._width, 4), dtype=np.float32)
                 rgba[:, :, :3] = self._last_pixels
                 rgba[:, :, 3] = 1.0
