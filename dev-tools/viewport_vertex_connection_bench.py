@@ -4,7 +4,8 @@ With the patched add-on installed, run in an isolated Blender user profile:
   blender -b --python-exit-code 1 --python dev-tools/viewport_vertex_connection_bench.py -- --output-dir results
 
 Add --ray-reconstruction to request real NGX output from this same session.
-Allow 20–25 minutes of uninterrupted cold compilation in the calling runner.
+Add --save-rr-packets to retain each pose's native input for numeric replay.
+A cold native start took 29 minutes on an NVIDIA L4. Budget time for setup too.
 Each film-read timeout starts after Start or EndSceneEdit returns. The script
 never clears the native kernel cache. Use a new output directory for each run.
 The results describe the exported transport, samples and actual images. Neither
@@ -119,11 +120,12 @@ def exported_config(bpy, slc, rr, emit):
     engine, sampler = convert(context, scene, exported, props.config)
     desc = props.devices.get_device_props()
     selected = []
-    for index, flag in enumerate(exported.get("opencl.devices.select", "")):
+    device_mask = exported.get("opencl.devices.select", "")
+    for index, flag in enumerate(device_mask):
         if flag == "1":
             prefix = f"opencl.device.{index}."
             selected.append((desc.Get(prefix + "name").GetString(), desc.Get(prefix + "type").GetString()))
-    emit("routing", engine=engine, sampler=sampler, selected_devices=selected,
+    emit("routing", engine=engine, sampler=sampler, selected_devices=selected, device_mask=device_mask,
          blender=bpy.app.version_string, vertex_connection=exported.get("path.vertexconnection.enable"),
          light_tracing=exported.get("path.lighttracing.enable"),
          shared_depth=exported.get("path.pathdepth.total"),
@@ -144,7 +146,7 @@ def exported_config(bpy, slc, rr, emit):
         "film.outputs.0.type = RGB\nfilm.outputs.0.filename = unused.exr\n"
         "film.outputs.1.type = OBJECT_ID\nfilm.outputs.1.filename = unused-id.png\n"
         "rtpath.resolutionreduction.preview = 1\nrtpath.resolutionreduction = 1")
-    return config, prefs
+    return config, prefs, device_mask
 
 
 def read_view(session, slc, label, directory, phase_start, start, timeout, previous, emit):
@@ -215,7 +217,7 @@ def read_view(session, slc, label, directory, phase_start, start, timeout, previ
                        f"(eye={eye}, light={light}, card_x={center})")
 
 
-def read_rr(session, consumer, backend, directory, label, last_id, timeout, emit):
+def read_rr_packet(session, label, last_id, timeout):
     deadline = time.monotonic() + timeout
     expected_x = 0 if label == "initial" else .8
     while time.monotonic() < deadline:
@@ -223,34 +225,68 @@ def read_rr(session, consumer, backend, directory, label, last_id, timeout, emit
         if packet is None or packet['frame_id'] <= last_id:
             continue
         last_id = packet['frame_id']
-        if not packet.get('complete'):
+        if (not packet.get('complete') or packet.get('source') != 'renderer_gpu'
+                or not packet.get('independent_samples')):
             continue
         # A camera edit can preserve temporal history and the scene epoch.
         # Check the renderer-owned pose of the exact packet we will evaluate.
         origin = np.linalg.solve(packet['world_to_camera'], [0., 0., 0., 1.])
         if not np.allclose(origin, [expected_x, 0., 5., 1.], atol=.002, rtol=0):
             continue
-        before = backend.stats()['frames']
-        pixels = consumer.process(packet)
-        stats = backend.stats()
-        if (stats['frames'] != before + 1 or pixels.shape != (HEIGHT, WIDTH, 4)
-                or pixels.dtype != np.float32 or not np.isfinite(pixels).all()
-                or pixels[:, :, :3].max() <= 0):
-            raise RuntimeError("NGX returned no verified nonblack evaluation")
-        save_image(directory, label + "-rr", pixels)
-        emit("rr_image", view=label, frame_id=last_id, scene_epoch=packet['scene_epoch'],
-             camera_origin=origin[:3].tolist(), frames_before=before,
-             frames_after=stats['frames'], evaluate_readback_seconds=stats['evaluate_readback_seconds'],
-             rgba_sha256=hashlib.sha256(np.ascontiguousarray(pixels)).hexdigest())
-        return last_id
+        return packet, origin[:3].tolist()
     raise TimeoutError(f"No complete {label} independent frame from the expected camera pose")
+
+
+def save_rr_packet(packet, origin, directory, label, emit):
+    """Persist the native arrays and JSON metadata. The private lease belongs to the session."""
+    arrays = {}
+    metadata = {}
+    for key, value in packet.items():
+        if key == '_frame_lease':
+            continue
+        if not key.isidentifier() or key in ('file', 'allow_pickle', 'metadata_json'):
+            raise ValueError(f"Unexpected native packet key: {key!r}")
+        if isinstance(value, np.ndarray):
+            if value.dtype.kind not in 'buif':
+                raise ValueError(f"Unexpected native array type for {key}: {value.dtype}")
+            arrays[key] = value
+        else:
+            metadata[key] = value
+    arrays['metadata_json'] = np.asarray(json.dumps(metadata, sort_keys=True, allow_nan=False))
+    path = directory / (label + "-rr-packet.npz")
+    partial = path.with_suffix('.npz.part')
+    try:
+        with partial.open('xb') as stream:
+            np.savez_compressed(stream, **arrays)
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)
+    emit("rr_packet", view=label, frame_id=packet['frame_id'], scene_epoch=packet['scene_epoch'],
+         camera_origin=origin, file=path.name, bytes=path.stat().st_size,
+         sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+
+def evaluate_rr(packet, origin, consumer, backend, directory, label, emit):
+    before = backend.stats()['frames']
+    pixels = consumer.process(packet)
+    stats = backend.stats()
+    if (stats['frames'] != before + 1 or pixels.shape != (HEIGHT, WIDTH, 4)
+            or pixels.dtype != np.float32 or not np.isfinite(pixels).all()
+            or pixels[:, :, :3].max() <= 0):
+        raise RuntimeError("NGX returned no verified nonblack evaluation")
+    save_image(directory, label + "-rr", pixels)
+    emit("rr_image", view=label, frame_id=packet['frame_id'], scene_epoch=packet['scene_epoch'],
+         camera_origin=origin, frames_before=before,
+         frames_after=stats['frames'], evaluate_readback_seconds=stats['evaluate_readback_seconds'],
+         rgba_sha256=hashlib.sha256(np.ascontiguousarray(pixels)).hexdigest())
 
 
 def run(args, emit):
     import bpy
     bpy.ops.preferences.addon_enable(module=PACKAGE)
     import pysuperluxcore as slc
-    config, prefs = exported_config(bpy, slc, args.ray_reconstruction, emit)
+    coherent = args.ray_reconstruction or args.save_rr_packets
+    config, prefs, device_mask = exported_config(bpy, slc, coherent, emit)
     scene = create_scene(slc)
     session = slc.RenderSession(slc.RenderConfig(config, scene))
     start = time.monotonic()
@@ -264,6 +300,19 @@ def run(args, emit):
         last_id = 0
         consumer = backend = None
         rr_error = None
+        pending_evaluations = []
+
+        def ensure_backend():
+            nonlocal backend, consumer
+            if consumer is None:
+                dlss = importlib.import_module(PACKAGE + ".engine.dlss_viewport")
+                opts, reason = dlss.configuration(prefs.dlss_library, prefs.dlss_runtime,
+                                                  device_mask=device_mask)
+                if opts is None:
+                    raise RuntimeError(reason)
+                backend = stack.enter_context(opts.backend())
+                consumer = importlib.import_module(PACKAGE + ".engine.dlss").RendererDLSS(backend)
+
         for label in ("initial", "moved"):
             if label == "moved":
                 camera = slc.Properties()
@@ -277,28 +326,50 @@ def run(args, emit):
                 ready = time.monotonic()
             center = read_view(session, slc, label, args.output_dir, ready, start,
                                args.frame_timeout, center, emit)
-            if args.ray_reconstruction and rr_error is None:
-                try:
-                    if consumer is None:
-                        dlss = importlib.import_module(PACKAGE + ".engine.dlss_viewport")
-                        opts, reason = dlss.configuration(prefs.dlss_library, prefs.dlss_runtime)
-                        if opts is None:
-                            raise RuntimeError(reason)
-                        backend = stack.enter_context(opts.backend())
-                        consumer = importlib.import_module(PACKAGE + ".engine.dlss").RendererDLSS(backend)
-                    last_id = read_rr(session, consumer, backend, args.output_dir, label,
-                                      last_id, min(args.frame_timeout, 35), emit)
-                except Exception as exc:
-                    rr_error = f"{type(exc).__name__}: {exc}"
-                    emit("rr_failure", view=label, reason=rr_error)
+            if not args.save_rr_packets and (not args.ray_reconstruction or rr_error):
+                continue
+            packet = None
+            timeout = min(args.frame_timeout, 35)
+            try:
+                if not args.save_rr_packets:
+                    ensure_backend()
+                packet, origin = read_rr_packet(session, label, last_id, timeout)
+                last_id = packet['frame_id']
+                if args.save_rr_packets:
+                    save_rr_packet(packet, origin, args.output_dir, label, emit)
+                    if args.ray_reconstruction:
+                        # Keep the immutable renderer lease until both poses are safely on disk.
+                        pending_evaluations.append((label, packet, origin))
+                else:
+                    evaluate_rr(packet, origin, consumer, backend, args.output_dir, label, emit)
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                rr_error = rr_error or reason
+                emit("rr_failure", view=label, reason=reason)
+            finally:
+                packet = None
+        for label, packet, origin in pending_evaluations:
+            try:
+                ensure_backend()
+                evaluate_rr(packet, origin, consumer, backend, args.output_dir, label, emit)
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                rr_error = rr_error or reason
+                emit("rr_failure", view=label, reason=reason)
+                break
+        pending_evaluations.clear()
+        packet = None
         if rr_error:
-            raise RuntimeError("Raw camera sequence saved; NGX verification failed: " + rr_error)
+            operation = "NGX verification" if args.ray_reconstruction else "RR packet capture"
+            raise RuntimeError(f"Raw camera sequence saved; {operation} failed: " + rr_error)
 
 
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--ray-reconstruction", action="store_true")
+    parser.add_argument("--save-rr-packets", action="store_true",
+                        help="save native input arrays and JSON metadata per pose; load with allow_pickle=False")
     parser.add_argument("--frame-timeout", type=int, default=120,
                         help="seconds for a readback after native Start/EndSceneEdit returns")
     args = parser.parse_args(argv)

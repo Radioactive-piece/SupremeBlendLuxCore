@@ -14,6 +14,55 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class DLSSLaunchEnvironmentTest(unittest.TestCase):
+    def setUp(self):
+        spec = spec_from_file_location('tested_dlss', ROOT / 'engine/dlss.py')
+        self.dlss = module_from_spec(spec)
+        with patch.dict(sys.modules, {spec.name: self.dlss, 'numpy': Mock()}):
+            spec.loader.exec_module(self.dlss)
+        self.lib = Mock()
+        self.lib.slc_dlss_abi.return_value = 1
+        self.lib.slc_dlss_create.return_value = 123
+        loader = patch.object(self.dlss.C, 'CDLL', return_value=self.lib)
+        loader.start()
+        self.addCleanup(loader.stop)
+        self.runtime = TemporaryDirectory()
+        self.addCleanup(self.runtime.cleanup)
+
+    def launch(self):
+        return self.dlss.CUDADLSS(self.runtime.name, self.runtime.name, library=sys.executable)
+
+    def test_linux_with_no_user_directories_stops_before_native_create(self):
+        with patch.object(sys, 'platform', 'linux'), patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(self.dlss.DLSSUnavailable, 'HOME'):
+                self.launch()
+            self.assertEqual(dict(os.environ), {})
+        self.lib.slc_dlss_create.assert_not_called()
+        self.lib.slc_dlss_destroy.assert_not_called()
+
+    def check_native_create(self, platform, environment):
+        self.lib.reset_mock()
+        with patch.object(sys, 'platform', platform), patch.dict(os.environ, environment, clear=True):
+            with self.launch():
+                self.lib.slc_dlss_create.assert_called_once()
+            self.assertEqual(dict(os.environ), environment)
+        self.lib.slc_dlss_destroy.assert_called_once_with(123)
+
+    def test_linux_with_only_home_can_enter_native_create(self):
+        self.check_native_create('linux', {'HOME': self.runtime.name})
+
+    def test_linux_with_full_or_partial_xdg_preserves_native_create(self):
+        xdg = {name: self.runtime.name for name in ('XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME')}
+        for environment in [xdg, dict(xdg, HOME=self.runtime.name)] + [{key: value} for key, value in xdg.items()]:
+            with self.subTest(environment=environment):
+                self.check_native_create('linux', environment)
+
+    def test_other_platforms_with_no_user_directories_preserve_native_create(self):
+        for platform in ('win32', 'darwin'):
+            with self.subTest(platform=platform):
+                self.check_native_create(platform, {})
+
+
 class ViewportDeviceRecoveryTest(unittest.TestCase):
     def setUp(self):
         runtime = TemporaryDirectory()
