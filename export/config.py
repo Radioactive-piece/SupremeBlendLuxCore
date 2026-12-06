@@ -586,9 +586,33 @@ def convert_viewport_engine(context, scene, definitions, config):
             )
             device = "CPU"
 
-    _convert_path(
-        config, definitions, using_hybridbackforward, device, True, scene
+    gpu_connections = (
+        device == "OCL" and not bidir and config.engine == "BIDIR"
+        and viewport.bidir_gpu_connections
+        and not (scene.superluxcore.debug.enabled and scene.superluxcore.debug.use_opencl_cpu)
     )
+    _convert_path(
+        config, definitions, using_hybridbackforward or gpu_connections, device, True, scene
+    )
+    if gpu_connections:
+        # A BIDIR scene has no PATH light-budget controls in its render panel.
+        # Give RTPATHOCL both populations, including on diffuse-only scenes
+        # where its automatic caustic detection would otherwise skip light paths.
+        # The native GPU kernel shares its maximum across the two subpaths.
+        # Respect both reference limits even when the scene uses unequal depths.
+        shared_depth = min(config.bidir_path_maxdepth, config.bidir_light_maxdepth)
+        definitions.update({
+            "path.pathdepth.total": shared_depth,
+            "path.pathdepth.diffuse": shared_depth,
+            "path.pathdepth.glossy": shared_depth,
+            "path.pathdepth.specular": shared_depth,
+            "path.pathdepth.volume": 0,  # Volume bounces share the diffuse limit.
+            "path.vertexconnection.enable": True,
+            "path.lighttracing.enable": True,
+            "path.lighttracing.only": False,
+            "path.lighttracing.taskfraction": 0.25,
+            "path.hybridbackforward.partition": 0.75,
+        })
     resolutionreduction = (
         viewport.resolution_reduction
         if viewport.reduce_resolution_on_edit
