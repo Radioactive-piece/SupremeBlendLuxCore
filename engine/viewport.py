@@ -58,9 +58,8 @@ def _worker(engine, context=None):
                 previous = worker._dlss_signature[0]
                 worker.configure_dlss(None)
                 engine._dlss_configuration_key = None
-                if (getattr(previous, 'render_mode', 'NATIVE') != 'NATIVE' and
-                        engine.session is not None and getattr(engine, 'exporter', None) is not None):
-                    _submit_config_update(engine, worker, context.scene, context)
+                if getattr(previous, 'render_mode', 'NATIVE') != 'NATIVE':
+                    engine._dlss_resize_pending = True
             return worker
         preferences = get_addon_preferences(context)
         transparent = bool(utils.is_valid_camera(context.scene.camera) and
@@ -98,17 +97,17 @@ def _worker(engine, context=None):
             previous = worker._dlss_signature[0]
             worker.configure_dlss(options, reason)
             engine._dlss_configuration_key = key
-            if (engine.session is not None and getattr(engine, 'exporter', None) is not None and
-                    getattr(previous, 'render_mode', 'NATIVE') != getattr(options, 'render_mode', 'NATIVE')):
-                _submit_config_update(engine, worker, context.scene, context)
+            if getattr(previous, 'render_mode', 'NATIVE') != getattr(options, 'render_mode', 'NATIVE'):
+                # This runs before the exporter sees today's device list. Apply
+                # the new scale with the freshly exported renderer configuration.
+                engine._dlss_resize_pending = True
         if (render_mode != 'NATIVE' and worker._dlss_signature[0] is not None and
                 worker.dlss_status.startswith('DLSS fallback: ')):
             # A failed SR path must restore the user's full physical input,
             # rather than leave an ordinary render at the reduced SR size.
             reason = worker.dlss_status
             worker.configure_dlss(None, reason)
-            if engine.session is not None and getattr(engine, 'exporter', None) is not None:
-                _submit_config_update(engine, worker, context.scene, context)
+            engine._dlss_resize_pending = True
     return worker
 
 
@@ -190,12 +189,22 @@ def _interaction_film_scale(engine):
     return 1
 
 
+def _with_dlss_resize(engine, changes):
+    # A display scale can change even when the physical scene has the same
+    # config. Consume it after the regular draw/update pass refreshed its cache.
+    if getattr(engine, '_dlss_resize_pending', False):
+        engine._dlss_resize_pending = False
+        return changes | export.Change.CONFIG
+    return changes
+
+
 def _submit_config_update(engine, worker, scene, context):
     # Interaction-scale restoration must target the latest viewport size.
     # Keeping the startup dimensions here resized a live film back to the
     # old window after a successful config resize.
     engine.last_viewport_size = utils.calc_filmsize(scene, context)
     props = engine.exporter.get_restart_config_props()
+    engine._engine_type = props.Get("renderengine.type").GetString()
     if _dlss_interaction_active(engine):
         render_props = pysuperluxcore.Properties()
         render_props.Set(props)
@@ -487,6 +496,7 @@ def view_update(engine, context, depsgraph, changes=None):
                     render_props.Set(pysuperluxcore.Property('film.width', rw))
                     render_props.Set(pysuperluxcore.Property('film.height', rh))
                     config_props = render_props
+                engine._dlss_resize_pending = False  # The fresh start already uses this scale.
                 worker.submit_start(superluxcore_scene, config_props)
         except Exception as error:
             engine.session = None
@@ -503,6 +513,7 @@ def view_update(engine, context, depsgraph, changes=None):
         return
 
     changes = engine.exporter.get_changes(depsgraph, context, changes)
+    changes = _with_dlss_resize(engine, changes)
 
     if not changes:
         return
@@ -689,6 +700,7 @@ def view_draw(engine, context, depsgraph):
     # Check for changes because some actions in Blender (e.g. moving the viewport
     # camera) do not trigger a view_update() call, but only a view_draw() call.
     changes = engine.exporter.get_viewport_changes(depsgraph, context)
+    changes = _with_dlss_resize(engine, changes)
 
     if changes & export.Change.CONFIG:
         # Config-only change detected during draw (e.g. viewport resize):
