@@ -38,7 +38,11 @@ class ViewportDeviceRecoveryTest(unittest.TestCase):
         self.dlss.configuration = Mock(wraps=self.dlss.configuration)
         self.settings = SimpleNamespace(use_denoiser=True, denoiser='DLSS', device='OCL')
         self.prefs = SimpleNamespace(gpu_backend='CUDA', dlss_library='', dlss_runtime=runtime.name)
-        scene = SimpleNamespace(superluxcore=SimpleNamespace(viewport=self.settings), camera=None)
+        self.device_settings = Mock()
+        self.device_settings.devices_to_selection_string.return_value = ''
+        self.debug = SimpleNamespace(enabled=False, use_opencl_cpu=False)
+        scene = SimpleNamespace(superluxcore=SimpleNamespace(
+            viewport=self.settings, devices=self.device_settings, debug=self.debug), camera=None)
         self.context = SimpleNamespace(scene=scene)
         self.worker = Mock()
         self.worker._dlss_signature = (None, '')
@@ -68,6 +72,61 @@ class ViewportDeviceRecoveryTest(unittest.TestCase):
 
     def configure(self, options, reason=''):
         self.worker._dlss_signature = (options, reason)
+
+    def test_ngx_device_follows_first_enabled_cuda_in_native_order(self):
+        # OpenCL/Vulkan aliases and the unsupported or disabled CUDA devices
+        # have numeric native indices, even when the name enumeration is shuffled.
+        kinds = ['OPENCL_GPU'] * 8 + ['CUDA_GPU', 'VULKAN_GPU', 'CUDA_GPU', 'CUDA_GPU']
+        self.devices.GetAllUniqueSubNames.return_value = sorted(
+            f'opencl.device.{i}' for i in range(len(kinds)))
+        self.devices.Get.side_effect = lambda key: SimpleNamespace(
+            GetString=lambda: kinds[int(key.split('.')[2])])
+
+        def set_mask(mask):
+            self.device_settings.devices_to_selection_string.return_value = mask
+            self.draw()
+            return self.worker._dlss_signature[0]
+
+        # CUDA ordinals 1 and 2 enabled. The first eight unrelated devices
+        # must not shift their driver ordinals, and CUDA 0 still counts.
+        opts = set_mask('000000000011')
+        opts.backend()
+        self.assertEqual(self.dlss.CUDADLSS.call_args.kwargs.get('device', 0), 1)
+        self.assertEqual(self.worker.configure_dlss.call_count, 1)
+        set_mask('000000000011')
+        self.assertEqual(self.worker.configure_dlss.call_count, 1)
+        opts = set_mask('000000000001')
+        opts.backend()
+        self.assertEqual(self.dlss.CUDADLSS.call_args.kwargs.get('device', 0), 2)
+        self.assertIsNone(set_mask('000000000000'))
+        self.assertIsNone(set_mask('000000000100'))  # stale mask points at Vulkan
+        opts = set_mask('')  # uninitialized Blender collection selects all hardware
+        opts.backend()
+        self.assertEqual(self.dlss.CUDADLSS.call_args.kwargs.get('device', 0), 0)
+        self.assertEqual(self.native.GetOpenCLDeviceDescs.call_count, 1)
+
+    def test_selected_device_arrives_while_an_unselected_cuda_is_already_visible(self):
+        self.devices.GetAllUniqueSubNames.return_value = ['opencl.device.0']
+        self.device_settings.devices_to_selection_string.return_value = '01'
+        self.draw()
+        self.assertEqual(self.worker._dlss_signature, (None, self.dlss.CUDA_DEVICE_NOT_FOUND))
+        for self.now in (.1, .9, 1., 1.9):
+            self.draw()
+        self.assertEqual(self.worker.configure_dlss.call_count, 1)
+        self.devices.GetAllUniqueSubNames.return_value.append('opencl.device.1')
+        self.now = 2.
+        self.draw()
+        self.worker._dlss_signature[0].backend()
+        self.assertEqual(self.dlss.CUDADLSS.call_args.kwargs['device'], 1)
+        self.assertEqual(self.worker.configure_dlss.call_count, 2)
+        self.assertEqual(self.native.GetOpenCLDeviceDescs.call_count, 3)
+
+    def test_debug_opencl_cpu_does_not_open_ngx_on_cuda_zero(self):
+        self.devices.GetAllUniqueSubNames.return_value = ['opencl.device.0']
+        self.debug.enabled = self.debug.use_opencl_cpu = True
+        self.draw()
+        self.assertIsNone(self.worker._dlss_signature[0])
+        self.native.GetOpenCLDeviceDescs.assert_not_called()
 
     def test_unchanged_settings_recover_once_after_enumeration_succeeds(self):
         self.draw()
