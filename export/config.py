@@ -709,12 +709,13 @@ def convert_viewport_engine(context, scene, definitions, config):
 
         _convert_opencl_settings(scene, definitions, using_hybridbackforward, gpu_selection)
 
-        if viewport.get_denoiser(context) == "DLSS":
+        if (viewport.get_denoiser(context) == "DLSS"
+                and not (scene.superluxcore.debug.enabled and scene.superluxcore.debug.use_opencl_cpu)):
             from ..engine.dlss_viewport import producer_available
             preferences = get_addon_preferences(context)
             # SDK paths belong to the display worker. Missing/restored runtimes
             # must not rebuild the render session or restart kernel compilation.
-            available, _ = producer_available(preferences.gpu_backend)
+            available, _ = producer_available(preferences.gpu_backend, gpu_selection)
             if available and not definitions.get("path.lighttracing.only", False):
                 definitions["rtpath.denoisingframes.enable"] = True
                 definitions["rtpath.denoisingframes.imagepipeline.enable"] = True
