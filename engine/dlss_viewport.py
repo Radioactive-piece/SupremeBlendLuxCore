@@ -12,6 +12,11 @@ from .dlss import CUDADLSS, DLSSUnavailable, DLSS_PRESETS, _library_path
 
 DLSS_RENDER_MODES = {'NATIVE': 1., 'QUALITY': 2. / 3., 'PERFORMANCE': .5}
 CUDA_DEVICE_NOT_FOUND = 'DLSS is waiting for an available NVIDIA RTX device'
+_CUDA_ENUMERATION_FAILED = 'DLSS could not enumerate devices: '
+
+
+def waiting_for_cuda(reason):
+    return reason == CUDA_DEVICE_NOT_FOUND or reason.startswith(_CUDA_ENUMERATION_FAILED)
 
 
 def render_size(size, mode='NATIVE'):
@@ -68,7 +73,11 @@ def _query_cuda_indices():
             return (), 'This renderer was built without NVIDIA CUDA support'
         if not hasattr(pysuperluxcore, 'DenoisingImagePipeline'):
             return (), 'DLSS requires an updated renderer installation'
-        devices = pysuperluxcore.GetOpenCLDeviceDescs()
+        try:
+            devices = pysuperluxcore.GetOpenCLDeviceDescs()
+        except RuntimeError as error:
+            # The native call can fail before the driver can list its devices.
+            return (), _CUDA_ENUMERATION_FAILED + str(error)
         count = len(devices.GetAllUniqueSubNames('opencl.device'))
         # The renderer appends every cuDeviceGet(i) result in ordinal order,
         # alongside descriptors for other APIs. Those aliases have no CUDA ordinal.

@@ -83,10 +83,9 @@ def _worker(engine, context=None):
         # Device availability can change without any Blender setting changing.
         # Reuse the one-second discovery cache until the missing device returns.
         needs_configuration = key != getattr(engine, '_dlss_configuration_key', None)
-        missing_device = dlss_viewport.CUDA_DEVICE_NOT_FOUND
-        if not needs_configuration and worker._dlss_signature[1] == missing_device:
+        if not needs_configuration and dlss_viewport.waiting_for_cuda(worker._dlss_signature[1]):
             _, reason = dlss_viewport.producer_available(device_mask=cuda_mask)
-            needs_configuration = reason != missing_device
+            needs_configuration = not dlss_viewport.waiting_for_cuda(reason)
         if needs_configuration:
             options, reason = None, ''
             if requested:
