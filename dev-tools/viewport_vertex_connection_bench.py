@@ -291,11 +291,11 @@ def run(args, emit):
     session = slc.RenderSession(slc.RenderConfig(config, scene))
     start = time.monotonic()
     emit("starting")
-    session.Start()
-    ready = time.monotonic()
-    emit("started", startup_seconds=ready-start)
     with ExitStack() as stack:
+        session.Start()
         stack.callback(session.Stop)
+        ready = time.monotonic()
+        emit("started", startup_seconds=ready-start)
         center = None
         last_id = 0
         consumer = backend = None
