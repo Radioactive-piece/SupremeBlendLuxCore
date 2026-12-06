@@ -58,26 +58,38 @@ def _worker(engine, context=None):
                 previous = worker._dlss_signature[0]
                 worker.configure_dlss(None)
                 engine._dlss_configuration_key = None
-                if (getattr(previous, 'render_mode', 'NATIVE') != 'NATIVE' and
-                        engine.session is not None and getattr(engine, 'exporter', None) is not None):
-                    _submit_config_update(engine, worker, context.scene, context)
+                if getattr(previous, 'render_mode', 'NATIVE') != 'NATIVE':
+                    engine._dlss_resize_pending = True
             return worker
         preferences = get_addon_preferences(context)
         transparent = bool(utils.is_valid_camera(context.scene.camera) and
                            export.blender_settings.transparent_film(context.scene))
         render_mode = getattr(vp, 'dlss_render_mode', 'NATIVE')
         output_size = utils.calc_filmsize(context.scene, context) if render_mode != 'NATIVE' else None
-        key = (requested, vp.device, utils.using_bidir_in_viewport(context.scene), preferences.gpu_backend,
+        bidir = utils.using_bidir_in_viewport(context.scene)
+        debug = context.scene.superluxcore.debug
+        opencl_cpu = debug.enabled and debug.use_opencl_cpu
+        # This reads only Blender's saved toggles; no native hardware probe on draw.
+        cuda_mask = (context.scene.superluxcore.devices.devices_to_selection_string()
+                     if vp.device == 'OCL' and not bidir and preferences.gpu_backend == 'CUDA'
+                     and not opencl_cpu else '')
+        key = (requested, vp.device, bidir, preferences.gpu_backend, cuda_mask, opencl_cpu,
                preferences.dlss_library, preferences.dlss_runtime, transparent,
                getattr(vp, 'dlss_preset', 'DEFAULT'),
                render_mode, output_size,
                os.environ.get('SUPERLUXCORE_DLSS_LIBRARY'),
                os.environ.get('SUPERLUXCORE_DLSS_RUNTIME'),
                os.environ.get('SUPERLUXCORE_DLSS_CACHE'))
-        if key != getattr(engine, '_dlss_configuration_key', None):
+        # Device availability can change without any Blender setting changing.
+        # Reuse the one-second discovery cache until the missing device returns.
+        needs_configuration = key != getattr(engine, '_dlss_configuration_key', None)
+        if not needs_configuration and dlss_viewport.waiting_for_cuda(worker._dlss_signature[1]):
+            _, reason = dlss_viewport.producer_available(device_mask=cuda_mask)
+            needs_configuration = not dlss_viewport.waiting_for_cuda(reason)
+        if needs_configuration:
             options, reason = None, ''
             if requested:
-                if vp.device != "OCL" or utils.using_bidir_in_viewport(context.scene):
+                if vp.device != "OCL" or bidir or opencl_cpu:
                     reason = 'DLSS requires the realtime GPU path; ordinary render active'
                 elif preferences.gpu_backend != "CUDA":
                     reason = 'DLSS requires the NVIDIA CUDA backend; ordinary render active'
@@ -85,23 +97,23 @@ def _worker(engine, context=None):
                     options, reason = dlss_viewport.configuration(
                         bpy.path.abspath(preferences.dlss_library) if preferences.dlss_library else '',
                         bpy.path.abspath(preferences.dlss_runtime) if preferences.dlss_runtime else '',
-                        getattr(vp, 'dlss_preset', 'DEFAULT'), render_mode)
+                        getattr(vp, 'dlss_preset', 'DEFAULT'), render_mode, device_mask=cuda_mask)
                     if options is not None:
                         options = replace(options, channels=4 if transparent else 3, output_size=output_size)
             previous = worker._dlss_signature[0]
             worker.configure_dlss(options, reason)
             engine._dlss_configuration_key = key
-            if (engine.session is not None and getattr(engine, 'exporter', None) is not None and
-                    getattr(previous, 'render_mode', 'NATIVE') != getattr(options, 'render_mode', 'NATIVE')):
-                _submit_config_update(engine, worker, context.scene, context)
+            if getattr(previous, 'render_mode', 'NATIVE') != getattr(options, 'render_mode', 'NATIVE'):
+                # This runs before the exporter sees today's device list. Apply
+                # the new scale with the freshly exported renderer configuration.
+                engine._dlss_resize_pending = True
         if (render_mode != 'NATIVE' and worker._dlss_signature[0] is not None and
                 worker.dlss_status.startswith('DLSS fallback: ')):
             # A failed SR path must restore the user's full physical input,
             # rather than leave an ordinary render at the reduced SR size.
             reason = worker.dlss_status
             worker.configure_dlss(None, reason)
-            if engine.session is not None and getattr(engine, 'exporter', None) is not None:
-                _submit_config_update(engine, worker, context.scene, context)
+            engine._dlss_resize_pending = True
     return worker
 
 
@@ -183,12 +195,22 @@ def _interaction_film_scale(engine):
     return 1
 
 
+def _with_dlss_resize(engine, changes):
+    # A display scale can change even when the physical scene has the same
+    # config. Consume it after the regular draw/update pass refreshed its cache.
+    if getattr(engine, '_dlss_resize_pending', False):
+        engine._dlss_resize_pending = False
+        return changes | export.Change.CONFIG
+    return changes
+
+
 def _submit_config_update(engine, worker, scene, context):
     # Interaction-scale restoration must target the latest viewport size.
     # Keeping the startup dimensions here resized a live film back to the
     # old window after a successful config resize.
     engine.last_viewport_size = utils.calc_filmsize(scene, context)
     props = engine.exporter.get_restart_config_props()
+    engine._engine_type = props.Get("renderengine.type").GetString()
     if _dlss_interaction_active(engine):
         render_props = pysuperluxcore.Properties()
         render_props.Set(props)
@@ -480,6 +502,7 @@ def view_update(engine, context, depsgraph, changes=None):
                     render_props.Set(pysuperluxcore.Property('film.width', rw))
                     render_props.Set(pysuperluxcore.Property('film.height', rh))
                     config_props = render_props
+                engine._dlss_resize_pending = False  # The fresh start already uses this scale.
                 worker.submit_start(superluxcore_scene, config_props)
         except Exception as error:
             engine.session = None
@@ -496,6 +519,7 @@ def view_update(engine, context, depsgraph, changes=None):
         return
 
     changes = engine.exporter.get_changes(depsgraph, context, changes)
+    changes = _with_dlss_resize(engine, changes)
 
     if not changes:
         return
@@ -613,51 +637,47 @@ def view_draw(engine, context, depsgraph):
                     "(each triangle of a meshlight counts as a separate light)")
 
     if engine.session is None:
-        config = scene.superluxcore.config
-        definitions = {}
-        try:
-            superluxcore_engine, _ = convert_viewport_engine(
-                context, scene, definitions, config
-            )
-        except Exception:
-            # A config failure must not take down view_draw — the real
-            # export in view_update reports the error via the error log.
-            superluxcore_engine = "RTPATHCPU"
-        message = ""
-
-        if superluxcore_engine.endswith("OCL"):
-            # The dummy Scene/RenderConfig below costs a full kernel-config
-            # build per redraw; HasCachedKernels() only changes when the
-            # config does, so cache it on the engine for the sessionless
-            # phase (cleared on every fresh start above).
-            if engine.kernel_check_cache is None:
-                # Create dummy renderconfig to check if we have to compile OpenCL kernels
-                superluxcore_scene = pysuperluxcore.Scene()
-                definitions = {
-                    "scene.camera.type": "perspective",
-                }
-                superluxcore_scene.Parse(utils.luxutils.create_props("", definitions))
-
-                devices = scene.superluxcore.devices
-                definitions = {
-                    "renderengine.type": "RTPATHOCL",
-                    "sampler.type": "TILEPATHSAMPLER",
-                    "scene.epsilon.min": config.min_epsilon,
-                    "scene.epsilon.max": config.max_epsilon,
-                    "opencl.devices.select": devices.devices_to_selection_string(),
-                }
-                config_props = utils.luxutils.create_props("", definitions)
-                renderconfig = pysuperluxcore.RenderConfig(config_props, superluxcore_scene)
-                engine.kernel_check_cache = (
-                    renderconfig.HasCachedKernels(),
-                    utils.get_addon_preferences(context).gpu_backend,
+        if engine.kernel_check_cache is None:
+            config = scene.superluxcore.config
+            definitions = {}
+            try:
+                render_engine, sampler = convert_viewport_engine(
+                    context, scene, definitions, config
                 )
-            has_cached_kernels, gpu_backend = engine.kernel_check_cache
-            if not has_cached_kernels:
-                message = (
-                    f"Compiling {gpu_backend} kernels ("
-                    "((just once, usually takes 15-30 minutes)"
-                )
+                if render_engine.endswith("OCL"):
+                    # Use the exact devices selected for this viewport, including
+                    # explicit Vulkan masks and the OpenCL CPU debugging path.
+                    probe = {
+                        key: value for key, value in definitions.items()
+                        if key.startswith("opencl.")
+                    }
+                    probe.update({
+                        "renderengine.type": render_engine,
+                        "sampler.type": sampler,
+                        "scene.epsilon.min": config.min_epsilon,
+                        "scene.epsilon.max": config.max_epsilon,
+                    })
+                    native_scene = pysuperluxcore.Scene()
+                    camera_props = utils.luxutils.create_props(
+                        "", {"scene.camera.type": "perspective"}
+                    )
+                    native_scene.Parse(camera_props)
+                    config_props = utils.luxutils.create_props("", probe)
+                    renderconfig = pysuperluxcore.RenderConfig(config_props, native_scene)
+                    backend = (
+                        "OpenCL" if probe.get("opencl.cpu.use")
+                        else utils.get_addon_preferences(context).gpu_backend
+                    )
+                    engine.kernel_check_cache = (renderconfig.HasCachedKernels(), backend)
+                else:
+                    engine.kernel_check_cache = (True, None)
+            except Exception:
+                # A failed preflight should not prevent the real export from
+                # starting and reporting its own diagnostic in view_update.
+                engine.kernel_check_cache = (True, None)
+
+        has_cached_kernels, gpu_backend = engine.kernel_check_cache
+        message = "" if has_cached_kernels else f"Compiling {gpu_backend} kernels"
 
         phase = worker.phase if worker is not None else ""
         _set_stats(
@@ -686,6 +706,7 @@ def view_draw(engine, context, depsgraph):
     # Check for changes because some actions in Blender (e.g. moving the viewport
     # camera) do not trigger a view_update() call, but only a view_draw() call.
     changes = engine.exporter.get_viewport_changes(depsgraph, context)
+    changes = _with_dlss_resize(engine, changes)
 
     if changes & export.Change.CONFIG:
         # Config-only change detected during draw (e.g. viewport resize):

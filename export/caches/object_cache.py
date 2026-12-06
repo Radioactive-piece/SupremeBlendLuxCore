@@ -1492,55 +1492,33 @@ class ObjectCache2:
         # Always instance in viewport so we can move objects around
         use_instancing = True
 
-        # Geometry updates (mesh edit, modifier edit etc.)
-        # MESH datablocks updated without an OBJECT geometry flag (see diff):
-        # collect their names so objects using them are refreshed below.
-        # The same applies to CURVE and CURVES (hair curves) datablocks.
-        mesh_updated_names = {
-            u.id.name
-            for u in depsgraph.updates
-            if isinstance(
-                u.id,
-                (
-                    bpy.types.Mesh,
-                    bpy.types.Curve,
-                    bpy.types.Curves,
-                    bpy.types.Volume,
-                    bpy.types.PointCloud,
-                ),
-            )
+        # A frame change can tag only the geometry datablock. Its evaluated
+        # owners may have different modifiers, and linked libraries can contain
+        # the same data name. Match owners by original ID, not by name.
+        geometry_types = (
+            bpy.types.Mesh, bpy.types.Curve, bpy.types.Curves,
+            bpy.types.Volume, bpy.types.PointCloud,
+        )
+        changed_data = {
+            update.id.original.as_pointer() for update in depsgraph.updates
+            if isinstance(update.id, geometry_types)
         }
-        normal_updates = [obj for obj in depsgraph.objects
-                          if obj.type in MESH_OBJECTS and normal_map_attributes.changed(obj)]
-        if depsgraph.id_type_updated("OBJECT") or mesh_updated_names or normal_updates:
-            # Node graph edits need fresh tangent channels in the viewport.
-            from types import SimpleNamespace
-            updates = list(depsgraph.updates) + [
-                SimpleNamespace(id=obj, is_updated_geometry=True)
-                for obj in normal_updates
-            ]
-            for dg_update in updates:
-                obj = None
-                if dg_update.is_updated_geometry and isinstance(
-                    dg_update.id, bpy.types.Object
-                ):
-                    obj = dg_update.id
-                elif (
-                    isinstance(dg_update.id, bpy.types.Object)
-                    and dg_update.id.data is not None
-                    and getattr(dg_update.id.data, "name", "") in mesh_updated_names
-                ):
-                    # Object itself not flagged, but its mesh datablock was.
-                    obj = dg_update.id
-                if obj is None:
-                    continue
-                if True:
-                    if not utils.is_obj_visible(
-                        obj
-                    ) or (context is not None and
-                          not obj.visible_in_viewport_get(context.space_data)):
-                        continue
+        owners = {}
+        for obj in depsgraph.objects:
+            data = obj.original.data if changed_data else None
+            if ((data is not None and data.as_pointer() in changed_data)
+                    or (obj.type in MESH_OBJECTS and normal_map_attributes.changed(obj))):
+                owners[obj.original.as_pointer()] = obj
 
+        if depsgraph.id_type_updated("OBJECT") or owners:
+            for update in depsgraph.updates:
+                if isinstance(update.id, bpy.types.Object) and update.is_updated_geometry:
+                    obj = update.id
+                    owners.setdefault(obj.original.as_pointer(), obj)
+            for obj in owners.values():
+                if utils.is_obj_visible(obj) and (
+                    context is None or obj.visible_in_viewport_get(context.space_data)
+                ):
                     if obj.type in MESH_OBJECTS:
                         if obj.type == "CURVES" and not obj.data == None:
                             if obj.data.rna_type.name == "Hair Curves":
