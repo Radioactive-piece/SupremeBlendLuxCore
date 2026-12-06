@@ -26,13 +26,26 @@ class SUPERLUXCORE_RENDER_PT_viewport_settings(RenderButtonsPanel, Panel):
         config = context.scene.superluxcore.config
         superluxcore_engine = config.engine
 
+        if superluxcore_engine == "BIDIR":
+            layout.prop(viewport, "use_bidir", text="Reference Bidirectional (CPU)")
+
         if not (superluxcore_engine == "BIDIR" and viewport.use_bidir):
             col = layout.column(align=True)
             col.prop(viewport, "device", text="Device", expand=False)
 
             if viewport.device == "OCL":
-                devices = context.scene.superluxcore.devices
-                _, reason = devices.viewport_gpu_selection(context, context.scene)
+                settings = context.scene.superluxcore
+                _, reason = settings.devices.viewport_gpu_selection(context, context.scene)
+                if superluxcore_engine == "BIDIR":
+                    debug_cpu = settings.debug.enabled and settings.debug.use_opencl_cpu
+                    choice = col.row()
+                    choice.enabled = not reason and not debug_cpu
+                    choice.prop(viewport, "bidir_gpu_connections")
+                    if choice.enabled and viewport.bidir_gpu_connections:
+                        depth = min(config.bidir_path_maxdepth, config.bidir_light_maxdepth)
+                        col.label(text=f"Shared GPU path depth: {depth}")
+                    if debug_cpu:
+                        col.label(text="Disable OpenCL CPU debugging to use GPU connections")
                 if reason:
                     layout.label(text=reason, icon=icons.ERROR)
                     layout.label(text="Using the CPU realtime viewport")
@@ -45,9 +58,6 @@ class SUPERLUXCORE_RENDER_PT_viewport_settings(RenderButtonsPanel, Panel):
             and config.path.hybridbackforward_enable
         ):
             layout.prop(viewport, "add_light_tracing")
-
-        if superluxcore_engine == "BIDIR":
-            layout.prop(viewport, "use_bidir")
 
         layout.prop(viewport, "use_infill")
         sub = layout.column(align=True)
