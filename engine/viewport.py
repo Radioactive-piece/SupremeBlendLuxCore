@@ -207,9 +207,8 @@ def _submit_config_update(engine, worker, scene, context):
             # preview releases restoration to the latest full region size.
             preview = pysuperluxcore.Properties()
             preview.Set(props)
-            w, h = _dlss_render_size(engine, *engine.last_viewport_size)
-            preview.Set(pysuperluxcore.Property("film.width", max(16, w // scale)))
-            preview.Set(pysuperluxcore.Property("film.height", max(16, h // scale)))
+            preview.Set(pysuperluxcore.Property("film.width", max(16, rw // scale)))
+            preview.Set(pysuperluxcore.Property("film.height", max(16, rh // scale)))
             props = preview
     worker.submit_config(props)
 
@@ -655,8 +654,8 @@ def view_draw(engine, context, depsgraph):
             has_cached_kernels, gpu_backend = engine.kernel_check_cache
             if not has_cached_kernels:
                 message = (
-                    f"Compiling {gpu_backend} kernels ("
-                    "((just once, usually takes 15-30 minutes)"
+                    f"Compiling {gpu_backend} kernels "
+                    "(just once, usually takes 15-30 minutes)"
                 )
 
         phase = worker.phase if worker is not None else ""
@@ -841,11 +840,6 @@ def view_draw(engine, context, depsgraph):
 
         # ...and denoise
         if use_dlss and dlss_handled:
-            if not dlss_handled and session is not None:
-                framebuffer.update_async(session, engine)
-                reader = framebuffer._read_thread
-                if reader is not None and reader.is_alive():
-                    engine.tag_redraw()
             status_message = "(Paused) " + status_message
         elif use_oidn and not framebuffer.denoised:
             # The background worker computes OIDN and reads its pixels; upload/draw
