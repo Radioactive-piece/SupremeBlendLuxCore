@@ -54,12 +54,13 @@ class DeviceSelectionTest(unittest.TestCase):
         self.devices.devices = []
         self.devices.use_native_cpu = False
         self.devices.get_device_props = lambda: self.native
-        viewport = NS(device="OCL", reduce_resolution_on_edit=True, resolution_reduction=4,
+        viewport = NS(device="OCL", bidir_gpu_connections=False,
+                      reduce_resolution_on_edit=True, resolution_reduction=4,
                       use_adaptive=False, use_fovea=False, get_denoiser=lambda _: None)
         self.scene = NS(superluxcore=NS(viewport=viewport, devices=self.devices, debug=self.debug))
         self.material = False
         self.bidir = False
-        self.config = NS(bidir_light_maxdepth=4, bidir_path_maxdepth=4, sampler="SOBOL")
+        self.config = NS(engine="PATH", bidir_light_maxdepth=4, bidir_path_maxdepth=4, sampler="SOBOL")
         exports = dict(utils=NS(in_material_shading_mode=lambda _: self.material,
                                 using_hybridbackforward_in_viewport=lambda _: False,
                                 using_bidir_in_viewport=lambda _: self.bidir,
@@ -128,6 +129,48 @@ class DeviceSelectionTest(unittest.TestCase):
         self.material, self.bidir = False, True
         self.assertEqual(self.render_config()[0], "BIDIRCPU")
         self.assertEqual(self.warnings, [])
+
+    def test_bidir_scene_can_preview_with_camera_and_light_vertices(self):
+        self.config.engine = "BIDIR"
+        self.scene.superluxcore.viewport.bidir_gpu_connections = True
+
+        engine, props = self.render_config()
+        self.assertEqual(engine, "RTPATHOCL")
+        self.assertTrue(props["path.vertexconnection.enable"])
+        self.assertTrue(props["path.lighttracing.enable"])
+        self.assertFalse(props["path.lighttracing.only"])
+        self.assertEqual(props["path.lighttracing.taskfraction"], 0.25)
+        self.assertEqual(props["path.hybridbackforward.partition"], 0.75)
+        self.assertEqual(props["opencl.devices.select"], "00100")
+        self.assertEqual(self.config.engine, "BIDIR")
+
+        for eye, light in ((3, 7), (9, 2), (4, 4)):
+            self.config.bidir_path_maxdepth, self.config.bidir_light_maxdepth = eye, light
+            _, props = self.render_config()
+            for component in ("total", "diffuse", "glossy", "specular"):
+                self.assertEqual(props["path.pathdepth." + component], min(eye, light))
+            self.assertEqual(props["path.pathdepth.volume"], 0)
+
+    def test_gpu_connections_are_opt_in_and_require_a_real_gpu(self):
+        vp = self.scene.superluxcore.viewport
+        self.config.engine = "BIDIR"
+        for selected, reference, device, built, expected in (
+            (False, False, "OCL", {"VULKAN"}, "RTPATHOCL"),
+            (True, True, "OCL", {"VULKAN"}, "BIDIRCPU"),
+            (True, False, "CPU", {"VULKAN"}, "RTPATHCPU"),
+            (True, False, "OCL", set(), "RTPATHCPU"),
+        ):
+            with self.subTest(selected=selected, reference=reference, device=device, built=built):
+                vp.bidir_gpu_connections, self.bidir, vp.device, self.built = (
+                    selected, reference, device, built
+                )
+                engine, props = self.render_config()
+                self.assertEqual(engine, expected)
+                self.assertNotIn("path.vertexconnection.enable", props)
+
+        vp.bidir_gpu_connections = True
+        self.config.engine, self.built = "PATH", {"VULKAN"}
+        self.assertNotIn("path.vertexconnection.enable", self.render_config()[1])
 
     def test_panel_and_export_report_the_same_fallback(self):
         draw = load_functions("ui/render/viewport.py", ("draw",), dict(icons=NS(ERROR=0)),
