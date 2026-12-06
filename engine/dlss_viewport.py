@@ -11,6 +11,7 @@ import numpy as np
 from .dlss import CUDADLSS, DLSSUnavailable, DLSS_PRESETS, _library_path
 
 DLSS_RENDER_MODES = {'NATIVE': 1., 'QUALITY': 2. / 3., 'PERFORMANCE': .5}
+CUDA_DEVICE_NOT_FOUND = 'DLSS is waiting for an available NVIDIA RTX device'
 
 
 def render_size(size, mode='NATIVE'):
@@ -64,13 +65,13 @@ def _query_producer_available(backend):
         if backend != 'CUDA':
             return False, 'DLSS requires the NVIDIA CUDA backend; ordinary render active'
         if not pysuperluxcore.GetPlatformDesc().Get('compile.LUXRAYS_ENABLE_CUDA').GetBool():
-            return False, 'DLSS requires an available NVIDIA RTX device'
+            return False, 'This renderer was built without NVIDIA CUDA support'
         if not hasattr(pysuperluxcore, 'DenoisingImagePipeline'):
             return False, 'DLSS requires an updated renderer installation'
         devices = pysuperluxcore.GetOpenCLDeviceDescs()
         if not any(devices.Get(name+'.type').GetString() == 'CUDA_GPU'
                    for name in devices.GetAllUniqueSubNames('opencl.device')):
-            return False, 'DLSS requires an available NVIDIA RTX device'
+            return False, CUDA_DEVICE_NOT_FOUND
         return True, ''
     except (RuntimeError, KeyError) as error:
         return False, str(error)

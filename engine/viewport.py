@@ -74,7 +74,14 @@ def _worker(engine, context=None):
                os.environ.get('SUPERLUXCORE_DLSS_LIBRARY'),
                os.environ.get('SUPERLUXCORE_DLSS_RUNTIME'),
                os.environ.get('SUPERLUXCORE_DLSS_CACHE'))
-        if key != getattr(engine, '_dlss_configuration_key', None):
+        # Device availability can change without any Blender setting changing.
+        # Reuse the one-second discovery cache until the missing device returns.
+        needs_configuration = key != getattr(engine, '_dlss_configuration_key', None)
+        missing_device = dlss_viewport.CUDA_DEVICE_NOT_FOUND
+        if not needs_configuration and worker._dlss_signature[1] == missing_device:
+            _, reason = dlss_viewport.producer_available()
+            needs_configuration = reason != missing_device
+        if needs_configuration:
             options, reason = None, ''
             if requested:
                 if vp.device != "OCL" or utils.using_bidir_in_viewport(context.scene):
@@ -613,51 +620,47 @@ def view_draw(engine, context, depsgraph):
                     "(each triangle of a meshlight counts as a separate light)")
 
     if engine.session is None:
-        config = scene.superluxcore.config
-        definitions = {}
-        try:
-            superluxcore_engine, _ = convert_viewport_engine(
-                context, scene, definitions, config
-            )
-        except Exception:
-            # A config failure must not take down view_draw — the real
-            # export in view_update reports the error via the error log.
-            superluxcore_engine = "RTPATHCPU"
-        message = ""
-
-        if superluxcore_engine.endswith("OCL"):
-            # The dummy Scene/RenderConfig below costs a full kernel-config
-            # build per redraw; HasCachedKernels() only changes when the
-            # config does, so cache it on the engine for the sessionless
-            # phase (cleared on every fresh start above).
-            if engine.kernel_check_cache is None:
-                # Create dummy renderconfig to check if we have to compile OpenCL kernels
-                superluxcore_scene = pysuperluxcore.Scene()
-                definitions = {
-                    "scene.camera.type": "perspective",
-                }
-                superluxcore_scene.Parse(utils.luxutils.create_props("", definitions))
-
-                devices = scene.superluxcore.devices
-                definitions = {
-                    "renderengine.type": "RTPATHOCL",
-                    "sampler.type": "TILEPATHSAMPLER",
-                    "scene.epsilon.min": config.min_epsilon,
-                    "scene.epsilon.max": config.max_epsilon,
-                    "opencl.devices.select": devices.devices_to_selection_string(),
-                }
-                config_props = utils.luxutils.create_props("", definitions)
-                renderconfig = pysuperluxcore.RenderConfig(config_props, superluxcore_scene)
-                engine.kernel_check_cache = (
-                    renderconfig.HasCachedKernels(),
-                    utils.get_addon_preferences(context).gpu_backend,
+        if engine.kernel_check_cache is None:
+            config = scene.superluxcore.config
+            definitions = {}
+            try:
+                render_engine, sampler = convert_viewport_engine(
+                    context, scene, definitions, config
                 )
-            has_cached_kernels, gpu_backend = engine.kernel_check_cache
-            if not has_cached_kernels:
-                message = (
-                    f"Compiling {gpu_backend} kernels ("
-                    "((just once, usually takes 15-30 minutes)"
-                )
+                if render_engine.endswith("OCL"):
+                    # Use the exact devices selected for this viewport, including
+                    # explicit Vulkan masks and the OpenCL CPU debugging path.
+                    probe = {
+                        key: value for key, value in definitions.items()
+                        if key.startswith("opencl.")
+                    }
+                    probe.update({
+                        "renderengine.type": render_engine,
+                        "sampler.type": sampler,
+                        "scene.epsilon.min": config.min_epsilon,
+                        "scene.epsilon.max": config.max_epsilon,
+                    })
+                    native_scene = pysuperluxcore.Scene()
+                    camera_props = utils.luxutils.create_props(
+                        "", {"scene.camera.type": "perspective"}
+                    )
+                    native_scene.Parse(camera_props)
+                    config_props = utils.luxutils.create_props("", probe)
+                    renderconfig = pysuperluxcore.RenderConfig(config_props, native_scene)
+                    backend = (
+                        "OpenCL" if probe.get("opencl.cpu.use")
+                        else utils.get_addon_preferences(context).gpu_backend
+                    )
+                    engine.kernel_check_cache = (renderconfig.HasCachedKernels(), backend)
+                else:
+                    engine.kernel_check_cache = (True, None)
+            except Exception:
+                # A failed preflight should not prevent the real export from
+                # starting and reporting its own diagnostic in view_update.
+                engine.kernel_check_cache = (True, None)
+
+        has_cached_kernels, gpu_backend = engine.kernel_check_cache
+        message = "" if has_cached_kernels else f"Compiling {gpu_backend} kernels"
 
         phase = worker.phase if worker is not None else ""
         _set_stats(
