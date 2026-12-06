@@ -30,15 +30,12 @@ class SUPERLUXCORE_RENDER_PT_viewport_settings(RenderButtonsPanel, Panel):
             col = layout.column(align=True)
             col.prop(viewport, "device", text="Device", expand=False)
 
-            if viewport.device == "OCL" and not (
-                utils.luxutils.is_opencl_build()
-                or utils.luxutils.is_cuda_build()
-            ):
-                layout.label(
-                    text="No GPU support in this SuperLuxCore version",
-                    icon=icons.ERROR,
-                )
-                layout.label(text="(Falling back to CPU realtime engine)")
+            if viewport.device == "OCL":
+                devices = context.scene.superluxcore.devices
+                _, reason = devices.viewport_gpu_selection(context, context.scene)
+                if reason:
+                    layout.label(text=reason, icon=icons.ERROR)
+                    layout.label(text="Using the CPU realtime viewport")
 
         layout.prop(viewport, "halt_time")
 
