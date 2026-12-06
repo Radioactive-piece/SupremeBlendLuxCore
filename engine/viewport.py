@@ -66,7 +66,14 @@ def _worker(engine, context=None):
                            export.blender_settings.transparent_film(context.scene))
         render_mode = getattr(vp, 'dlss_render_mode', 'NATIVE')
         output_size = utils.calc_filmsize(context.scene, context) if render_mode != 'NATIVE' else None
-        key = (requested, vp.device, utils.using_bidir_in_viewport(context.scene), preferences.gpu_backend,
+        bidir = utils.using_bidir_in_viewport(context.scene)
+        debug = context.scene.superluxcore.debug
+        opencl_cpu = debug.enabled and debug.use_opencl_cpu
+        # This reads only Blender's saved toggles; no native hardware probe on draw.
+        cuda_mask = (context.scene.superluxcore.devices.devices_to_selection_string()
+                     if vp.device == 'OCL' and not bidir and preferences.gpu_backend == 'CUDA'
+                     and not opencl_cpu else '')
+        key = (requested, vp.device, bidir, preferences.gpu_backend, cuda_mask, opencl_cpu,
                preferences.dlss_library, preferences.dlss_runtime, transparent,
                getattr(vp, 'dlss_preset', 'DEFAULT'),
                render_mode, output_size,
@@ -78,12 +85,12 @@ def _worker(engine, context=None):
         needs_configuration = key != getattr(engine, '_dlss_configuration_key', None)
         missing_device = dlss_viewport.CUDA_DEVICE_NOT_FOUND
         if not needs_configuration and worker._dlss_signature[1] == missing_device:
-            _, reason = dlss_viewport.producer_available()
+            _, reason = dlss_viewport.producer_available(device_mask=cuda_mask)
             needs_configuration = reason != missing_device
         if needs_configuration:
             options, reason = None, ''
             if requested:
-                if vp.device != "OCL" or utils.using_bidir_in_viewport(context.scene):
+                if vp.device != "OCL" or bidir or opencl_cpu:
                     reason = 'DLSS requires the realtime GPU path; ordinary render active'
                 elif preferences.gpu_backend != "CUDA":
                     reason = 'DLSS requires the NVIDIA CUDA backend; ordinary render active'
@@ -91,7 +98,7 @@ def _worker(engine, context=None):
                     options, reason = dlss_viewport.configuration(
                         bpy.path.abspath(preferences.dlss_library) if preferences.dlss_library else '',
                         bpy.path.abspath(preferences.dlss_runtime) if preferences.dlss_runtime else '',
-                        getattr(vp, 'dlss_preset', 'DEFAULT'), render_mode)
+                        getattr(vp, 'dlss_preset', 'DEFAULT'), render_mode, device_mask=cuda_mask)
                     if options is not None:
                         options = replace(options, channels=4 if transparent else 3, output_size=output_size)
             previous = worker._dlss_signature[0]
