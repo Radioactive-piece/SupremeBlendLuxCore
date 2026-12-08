@@ -757,12 +757,10 @@ class SessionWorker:
                     if props.IsDefined(name):
                         self._config_props.Set(props.Get(name))
             self.mutation_seq += 1
-            resume_dlss = self._dlss_worker is not None and any(
-                name.startswith(("film.imagepipeline", "film.radiancescales"))
-                for name in props.GetAllNames())
-            if resume_dlss and session.IsInPause():
+            should_resume = bool(props.GetAllNames())
+            if should_resume and session.IsInPause():
                 session.Resume()
-        if resume_dlss:
+        if should_resume:
             engine = self._get_engine()
             if engine is not None:
                 try:

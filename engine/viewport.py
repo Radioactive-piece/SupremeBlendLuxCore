@@ -219,13 +219,15 @@ def _submit_film_scale(engine, worker, scale):
 
     ``engine._film_scale`` records the requested factor so a redundant
     request is never re-parsed; the framebuffer itself follows the live
-    film dims, so no display-side coordination is needed."""
+    film dims, so no display-side coordination is needed. Returns True
+    when a resize Parse job was queued.
+    """
     if getattr(engine, "_film_scale", 1) == scale:
-        return
+        return False
     engine._film_scale = scale
     w, h = getattr(engine, "last_viewport_size", (0, 0))
     if w <= 0 or h <= 0:
-        return
+        return False
     w, h = _dlss_render_size(engine, w, h)
     props = pysuperluxcore.Properties()
     props.Set(pysuperluxcore.Property(
@@ -233,40 +235,51 @@ def _submit_film_scale(engine, worker, scale):
     props.Set(pysuperluxcore.Property(
         "film.height", max(16, h // scale)))
     worker.submit_parse(props)
+    return True
 
 
-def _restore_interaction(engine, worker, framebuffer):
+def _restore_interaction(engine, worker, framebuffer, force=False):
     """Restore full resolution after a fresh preview, with a bounded wait.
 
     A fixed .4s tail can regrow a coherent film before its first complete
     preview is delivered, throwing away the very work needed for feedback.
     Only a DLSS upload belonging to the current session/edit and requested
     preview size releases that hold. Failure or a stalled producer still
-    restores the physical film after the bounded deadline.
+    restores the physical film after the bounded deadline. When ``force`` is
+    True (e.g. before pausing at halt_time), restore immediately so a paused
+    viewport is never left in downscaled preview mode.
     """
-    if not getattr(engine, "_dyn_res_active", False):
-        return
+    if worker is None or not getattr(engine, "_dyn_res_active", False):
+        return False
     now = time()
     until = getattr(engine, "_dyn_res_until", 0)
-    if now <= until:
-        return
+    if not force and now <= until:
+        return False
     scale = getattr(engine, "_film_scale", 1)
-    if (scale > 1 and _dlss_interaction_active(engine)
+    if (not force and scale > 1 and _dlss_interaction_active(engine)
             and now < until + _DLSS_PREVIEW_MAX_WAIT_S):
         w, h = _dlss_render_size(engine, *getattr(engine, "last_viewport_size", (0, 0)))
         expected = (max(16, w // scale), max(16, h // scale))
         ready = (framebuffer is not None
                  and framebuffer._dlss_owner == (id(engine.session), worker.mutation_seq)
-                 and (getattr(framebuffer, '_dlss_last_source_size', None) or
+                 and (getattr(framebuffer, "_dlss_last_source_size", None) or
                       (framebuffer._width, framebuffer._height)) == expected
                  and not worker.phase
                  and not getattr(engine, "_deferred_edit_jobs", None))
         if not ready:
             engine.tag_redraw()
-            return
+            return False
     engine._dyn_res_active = False
-    _submit_film_scale(engine, worker, 1)
+    resized = _submit_film_scale(engine, worker, 1)
     worker.submit_resolution_reduction(0)
+    if resized:
+        # Film dimensions reset the native film to zero samples: re-anchor the
+        # halt timer and hold the last preview until full-res samples arrive.
+        engine.viewport_start_time = time()
+        if framebuffer is not None:
+            framebuffer.begin_reset(engine=engine)
+            framebuffer.reset_denoiser()
+    return True
 
 
 def _set_stats(engine, text, sub):
@@ -801,7 +814,10 @@ def view_draw(engine, context, depsgraph):
                     pass
 
             if samples >= 5:
-                _locked_session_call(engine, session.Pause)
+                if _restore_interaction(engine, worker, framebuffer, force=True):
+                    engine.tag_redraw()
+                else:
+                    _locked_session_call(engine, session.Pause)
             else:
                 engine.tag_redraw()
         framebuffer.draw(context, scene)
@@ -827,7 +843,16 @@ def view_draw(engine, context, depsgraph):
     if use_dlss and not dlss_handled:
         status_message += "; OIDN fallback"
 
-    if rendered_time > halt_time:
+    force_restored = False
+    if rendered_time > halt_time and getattr(engine, "_dyn_res_active", False):
+        force_restored = _restore_interaction(
+            engine, worker, framebuffer, force=True
+        )
+        rendered_time = time() - engine.viewport_start_time
+        if force_restored:
+            engine.tag_redraw()
+
+    if not force_restored and rendered_time > halt_time:
         # Put in pause... (non-blocking: if the worker is mid-edit the
         # pause is simply retried on the next draw instead of freezing)
         paused = (

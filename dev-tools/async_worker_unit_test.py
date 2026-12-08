@@ -484,6 +484,42 @@ def test_pause_resume_edit():
     worker.shutdown()
 
 
+def test_pause_resume_parse():
+    engine, worker, _ = make_start_worker()
+    config = FakeProperties("renderengine.type", "film.width", "film.height") << ("PATHCPU", 320, 180)
+    worker.submit_start(FakeScene(), config)
+    wait_until(lambda: engine.session is not None)
+
+    # Non-DLSS Parse updates (imagepipeline / halt settings) must resume a paused session.
+    engine.session.paused = True
+    engine.session.log.clear()
+    engine.viewport_start_time = 100.0
+    worker.submit_parse(FakeProperties("film.imagepipeline.0.type") << "TONEMAP_LINEAR")
+    ok = wait_until(lambda: "Resume" in engine.session.log)
+    check("non-DLSS parse resumes paused session", ok and not engine.session.paused)
+    check("non-DLSS parse re-anchors halt timer", (engine.viewport_start_time or 0) > 100.0)
+
+    # Full-res interaction film restore (film.width/height) must also resume and update cache.
+    engine.session.paused = True
+    engine.session.log.clear()
+    engine.viewport_start_time = 200.0
+    resize = FakeProperties("film.width", "film.height") << (640, 360)
+    worker.submit_parse(resize)
+    ok = wait_until(lambda: "Resume" in engine.session.log)
+    check("film resize parse resumes paused session", ok and not engine.session.paused)
+    check("film resize updates config props cache", worker._config_props.Get("film.width").Get() == 640)
+    check("film resize re-anchors halt timer", (engine.viewport_start_time or 0) > 200.0)
+
+    # Empty Parse props should be a no-op for pause state.
+    engine.session.paused = True
+    engine.session.log.clear()
+    engine.viewport_start_time = 300.0
+    worker.submit_parse(FakeProperties())
+    ok = wait_until(lambda: "Parse" in engine.session.log)
+    check("empty parse keeps paused session paused", ok and "Resume" not in engine.session.log and engine.session.paused)
+    worker.shutdown()
+
+
 def main():
     test_recorded_scene()
     test_replay()
@@ -494,6 +530,7 @@ def main():
     test_newest_start_wins()
     test_error_latch()
     test_pause_resume_edit()
+    test_pause_resume_parse()
 
     failed = [n for n, ok in results if not ok]
     print("\n%d checks, %d failed" % (len(results), len(failed)))
