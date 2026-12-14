@@ -46,31 +46,54 @@ class SuperLuxCoreDeviceSettings(PropertyGroup):
     def get_devices_hash_str(self, device_props):
         return str(device_props)
 
+    def _selection_for_type(self, device_type):
+        if self.devices:
+            return "".join(
+                "1" if device.enabled and device.type == device_type else "0"
+                for device in self.devices
+            )
+
+        # A new scene can reach view_draw before load_post populates its RNA
+        # collection. Read device descriptions without mutating Blender data.
+        props = self.get_device_props()
+        prefixes = props.GetAllUniqueSubNames("opencl.device")
+        return "".join(
+            "1" if props.Get(f"opencl.device.{index}.type").GetString() == device_type else "0"
+            for index in range(len(prefixes))
+        )
+
     def devices_to_selection_string(self):
-        preferences = get_addon_preferences(bpy.context)
-        selection = ""
+        if not self.devices:
+            return ""  # Preserve the renderer default for non-viewport exports.
+        backend = get_addon_preferences(bpy.context).gpu_backend
+        return self._selection_for_type(f"{backend}_GPU")
 
-        for device in self.devices:
-            enabled = device.enabled
-            # Never use OpenCL CPU devices
-            if device.type == "OPENCL_CPU":
-                enabled = False
-            
-            if device.type == "OPENCL_GPU" and preferences.gpu_backend != "OPENCL":
-                enabled = False
-            
-            if device.type == "CUDA_GPU" and preferences.gpu_backend != "CUDA":
-                enabled = False
+    def viewport_gpu_selection(self, context, scene):
+        """Return the native device mask and an actionable CPU-fallback reason."""
+        debug = scene.superluxcore.debug
+        opencl_cpu = debug.enabled and debug.use_opencl_cpu
+        backend = "OPENCL" if opencl_cpu else get_addon_preferences(context).gpu_backend
+        flag = "compile.LUXRAYS_ENABLE_" + backend
+        try:
+            if not pysuperluxcore.GetPlatformDesc().Get(flag, [False]).GetBool():
+                return "", f"{backend} is unavailable in this renderer build"
 
-            if device.type == "METAL_GPU" and preferences.gpu_backend != "METAL":
-                enabled = False
+            if opencl_cpu:
+                # Debugging selects OpenCL CPUs through opencl.cpu.use and
+                # intentionally ignores the ordinary GPU toggles.
+                props = self.get_device_props()
+                for prefix in props.GetAllUniqueSubNames("opencl.device"):
+                    if props.Get(prefix + ".type").GetString() == "OPENCL_CPU":
+                        return "", ""
+                return "", "No OpenCL CPU device is available for GPU debugging"
 
-            if device.type == "VULKAN_GPU" and preferences.gpu_backend != "VULKAN":
-                enabled = False
+            selection = self._selection_for_type(f"{backend}_GPU")
+        except RuntimeError as exc:
+            return "", f"Cannot enumerate {backend} devices: {exc}"
 
-            selection += "1" if enabled else "0"
-
-        return selection
+        if "1" not in selection:
+            return "", f"No enabled {backend} GPU; check Render Devices or choose another backend"
+        return selection, ""
 
     def get_gpu_devices(self, context):
         gpu_backend = get_addon_preferences(context).gpu_backend

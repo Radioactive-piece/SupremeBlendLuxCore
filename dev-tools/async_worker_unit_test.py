@@ -13,6 +13,7 @@ import os
 import sys
 import threading
 import time
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -39,6 +40,9 @@ class FakeProperty:
 
     def GetString(self, index=0):
         return str(self.values[index])
+
+    def GetBool(self, index=0):
+        return bool(self.values[index])
 
 
 class FakeProperties:
@@ -359,6 +363,22 @@ def test_replay():
 # ------------------------------------------------------------ SessionWorker
 
 
+def test_precompile_kernels():
+    for engine, vertex_connection, coherent, expect_fill in (
+        ("RTPATHOCL", True, False, False),
+        ("RTPATHOCL", False, True, False),
+        ("RTPATHOCL", False, False, True),
+        ("PATHOCL", True, False, True),
+    ):
+        props = FakeProperties("renderengine.type", "path.vertexconnection.enable",
+                               "rtpath.denoisingframes.enable") << (engine, vertex_connection, coherent)
+        with patch.object(worker_mod, "_uses_device_type", return_value=False), \
+             patch.object(fake_pysuperluxcore, "KernelCacheFill") as fill:
+            ran = worker_mod.precompile_kernels(props, FakeConfig(props))
+        check(f"cold precompile {engine} VC={vertex_connection} coherent={coherent}",
+              ran == expect_fill and fill.call_count == int(expect_fill))
+
+
 def make_start_worker(start_delay=0.0):
     engine = FakeEngine()
     worker = SessionWorker(engine)
@@ -487,6 +507,7 @@ def test_pause_resume_edit():
 def main():
     test_recorded_scene()
     test_replay()
+    test_precompile_kernels()
     test_start()
     test_edit_and_parse()
     test_config_coalescing()

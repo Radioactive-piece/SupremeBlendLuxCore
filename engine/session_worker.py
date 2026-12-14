@@ -83,11 +83,12 @@ def precompile_kernels(config_props, renderconfig, progress_cb=None):
     # this worker, so the generic fill only adds startup work and memory.
     if _uses_device_type(config_props, "METAL_GPU"):
         return False
-    # Coherent DLSS frames start one exact realtime program below. The
-    # generic filler first compiles an unused PATHOCL program and cannot
-    # represent this scene's guide/material feature set.
-    if (renderengine_type == "RTPATHOCL" and config_props.Get(
-            "rtpath.denoisingframes.enable", [False]).GetBool()):
+    # KernelCacheFill omits both guide capture and vertex connections from
+    # its test scene. Start the actual realtime session to compile either.
+    if renderengine_type == "RTPATHOCL" and (
+        config_props.Get("rtpath.denoisingframes.enable", [False]).GetBool()
+        or config_props.Get("path.vertexconnection.enable", [False]).GetBool()
+    ):
         return False
     if renderconfig.HasCachedKernels():
         return False

@@ -111,6 +111,18 @@ class SuperLuxCoreViewportSettings(bpy.types.PropertyGroup):
             "but can't handle complex light paths"
         ),
     )
+    bidir_gpu_connections: BoolProperty(
+        update=_update_viewport_settings,
+        name="GPU Vertex Connections (Experimental)",
+        default=False,
+        description=(
+            "Preview a bidirectional scene by connecting camera and light vertices "
+            "in the realtime GPU integrator, with a 25% light-task fraction and a shared "
+            "depth capped by the shorter of the reference eye and light limits. "
+            "Brightness can differ from the reference bidirectional render"
+        ),
+    )
+
     add_light_tracing: BoolProperty(
         update=_update_viewport_settings,
         name="Add Light Tracing",

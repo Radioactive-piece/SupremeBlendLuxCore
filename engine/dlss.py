@@ -166,6 +166,11 @@ class CUDADLSS:
         lib.slc_dlss_destroy.argtypes = [C.c_void_p]
         lib.slc_dlss_destroy.restype = None
         message = C.create_string_buffer(1024)
+        # Linux NGX can abort inside create when its launcher has no user directories.
+        user_dirs = ('HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME')
+        if sys.platform.startswith('linux') and not any(name in os.environ for name in user_dirs):
+            raise DLSSUnavailable('Linux NGX requires a user directory. Set HOME to a writable directory '
+                                  'in the Blender launcher and restart Blender.')
         self._handle = lib.slc_dlss_create(device, os.fsencode(runtime_dir), os.fsencode(cache_dir), memory_limit, message, len(message))
         if not self._handle:
             raise DLSSUnavailable(message.value.decode('utf8', errors='replace'))

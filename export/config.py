@@ -514,7 +514,7 @@ def convert(exporter, scene, context=None, engine=None):
         return pysuperluxcore.Properties()
 
 
-def _convert_opencl_settings(scene, definitions, is_final_render):
+def _convert_opencl_settings(scene, definitions, is_final_render, selection=None):
     if scene.superluxcore.debug.enabled and scene.superluxcore.debug.use_opencl_cpu:
         # This is a mode for debugging OpenCL problems.
         # If the problem shows up in this mode, it is most
@@ -527,7 +527,7 @@ def _convert_opencl_settings(scene, definitions, is_final_render):
         definitions["opencl.cpu.use"] = False
         definitions["opencl.gpu.use"] = True
         definitions["opencl.devices.select"] = (
-            opencl.devices_to_selection_string()
+            opencl.devices_to_selection_string() if selection is None else selection
         )
 
         # OpenCL CPU (hybrid render) thread settings. Only enabled in final render.
@@ -574,17 +574,45 @@ def convert_viewport_engine(context, scene, definitions, config):
     viewport = scene.superluxcore.viewport
     using_hybridbackforward = utils.using_hybridbackforward_in_viewport(scene)
 
+    bidir = utils.using_bidir_in_viewport(scene)
     device = viewport.device
-    if device == "OCL" and not (
-        utils.luxutils.is_opencl_build() or utils.luxutils.is_cuda_build()
-    ):
-        msg = "Config: SuperLuxCore was built without GPU support, can't use GPU engine in viewport"
-        SuperLuxCoreErrorLog.add_warning(msg)
-        device = "CPU"
+    gpu_selection = None
+    if device == "OCL" and not bidir:
+        devices = scene.superluxcore.devices
+        gpu_selection, reason = devices.viewport_gpu_selection(context, scene)
+        if reason:
+            SuperLuxCoreErrorLog.add_warning(
+                f"Config: {reason}. Using the CPU realtime viewport."
+            )
+            device = "CPU"
 
-    _convert_path(
-        config, definitions, using_hybridbackforward, device, True, scene
+    gpu_connections = (
+        device == "OCL" and not bidir and config.engine == "BIDIR"
+        and viewport.bidir_gpu_connections
+        and not (scene.superluxcore.debug.enabled and scene.superluxcore.debug.use_opencl_cpu)
     )
+    _convert_path(
+        config, definitions, using_hybridbackforward or gpu_connections, device, True, scene
+    )
+    if gpu_connections:
+        # A BIDIR scene has no PATH light-budget controls in its render panel.
+        # Give RTPATHOCL both populations, including on diffuse-only scenes
+        # where its automatic caustic detection would otherwise skip light paths.
+        # The native GPU kernel shares its maximum across the two subpaths.
+        # Respect both reference limits even when the scene uses unequal depths.
+        shared_depth = min(config.bidir_path_maxdepth, config.bidir_light_maxdepth)
+        definitions.update({
+            "path.pathdepth.total": shared_depth,
+            "path.pathdepth.diffuse": shared_depth,
+            "path.pathdepth.glossy": shared_depth,
+            "path.pathdepth.specular": shared_depth,
+            "path.pathdepth.volume": 0,  # Volume bounces share the diffuse limit.
+            "path.vertexconnection.enable": True,
+            "path.lighttracing.enable": True,
+            "path.lighttracing.only": False,
+            "path.lighttracing.taskfraction": 0.25,
+            "path.hybridbackforward.partition": 0.75,
+        })
     resolutionreduction = (
         viewport.resolution_reduction
         if viewport.reduce_resolution_on_edit
@@ -619,7 +647,7 @@ def convert_viewport_engine(context, scene, definitions, config):
         definitions[prefix + ".fovea.radius"] = viewport.fovea_radius
         definitions[prefix + ".fovea.depthscale"] = viewport.fovea_depthscale
 
-    if utils.using_bidir_in_viewport(scene):
+    if bidir:
         superluxcore_engine = "BIDIRCPU"
         definitions["light.maxdepth"] = config.bidir_light_maxdepth
         definitions["path.maxdepth"] = config.bidir_path_maxdepth
@@ -679,14 +707,15 @@ def convert_viewport_engine(context, scene, definitions, config):
         # per-pass budget stays ~64K samples on any viewport.
         definitions["rtpath.resolutionreduction"] = steady_rr
 
-        _convert_opencl_settings(scene, definitions, using_hybridbackforward)
+        _convert_opencl_settings(scene, definitions, using_hybridbackforward, gpu_selection)
 
-        if viewport.get_denoiser(context) == "DLSS":
+        if (viewport.get_denoiser(context) == "DLSS"
+                and not (scene.superluxcore.debug.enabled and scene.superluxcore.debug.use_opencl_cpu)):
             from ..engine.dlss_viewport import producer_available
             preferences = get_addon_preferences(context)
             # SDK paths belong to the display worker. Missing/restored runtimes
             # must not rebuild the render session or restart kernel compilation.
-            available, _ = producer_available(preferences.gpu_backend)
+            available, _ = producer_available(preferences.gpu_backend, gpu_selection)
             if available and not definitions.get("path.lighttracing.only", False):
                 definitions["rtpath.denoisingframes.enable"] = True
                 definitions["rtpath.denoisingframes.imagepipeline.enable"] = True

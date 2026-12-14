@@ -11,6 +11,12 @@ import numpy as np
 from .dlss import CUDADLSS, DLSSUnavailable, DLSS_PRESETS, _library_path
 
 DLSS_RENDER_MODES = {'NATIVE': 1., 'QUALITY': 2. / 3., 'PERFORMANCE': .5}
+CUDA_DEVICE_NOT_FOUND = 'DLSS is waiting for an available NVIDIA RTX device'
+_CUDA_ENUMERATION_FAILED = 'DLSS could not enumerate devices: '
+
+
+def waiting_for_cuda(reason):
+    return reason == CUDA_DEVICE_NOT_FOUND or reason.startswith(_CUDA_ENUMERATION_FAILED)
 
 
 def render_size(size, mode='NATIVE'):
@@ -28,6 +34,7 @@ class DLSSViewportOptions:
     render_mode: str = 'NATIVE'
     output_size: tuple = None
     trace_reduction: int = 1  # Final-render policy; viewport always uses 1.
+    cuda_device: int = 0
 
     def input_size(self, size):
         return render_size(size, self.render_mode)
@@ -41,7 +48,8 @@ class DLSSViewportOptions:
             budget = max(budget, width * height * 84 + self.output_size[0] * self.output_size[1] * 32)
             if budget > 1024**3:
                 raise DLSSUnavailable('DLSS upscaling buffers exceed the 1 GiB budget')
-        return CUDADLSS(self.runtime, self.cache, library=self.library, preset=self.preset, memory_limit=budget)
+        return CUDADLSS(self.runtime, self.cache, device=self.cuda_device, library=self.library,
+                        preset=self.preset, memory_limit=budget)
 
     def postprocessor(self):
         return DLSSViewportPostprocessor(self.channels)
@@ -58,55 +66,68 @@ class DLSSViewportPostprocessor:
         return output if self.channels == 4 else np.ascontiguousarray(output[:, :, :3])
 
 
-def _query_producer_available(backend):
-    """Renderer capability only; SDK paths never change physical rendering."""
+def _query_cuda_indices():
+    """Numeric hardware-mask indices, in CUDA driver ordinal order."""
     try:
-        if backend != 'CUDA':
-            return False, 'DLSS requires the NVIDIA CUDA backend; ordinary render active'
         if not pysuperluxcore.GetPlatformDesc().Get('compile.LUXRAYS_ENABLE_CUDA').GetBool():
-            return False, 'DLSS requires an available NVIDIA RTX device'
+            return (), 'This renderer was built without NVIDIA CUDA support'
         if not hasattr(pysuperluxcore, 'DenoisingImagePipeline'):
-            return False, 'DLSS requires an updated renderer installation'
-        devices = pysuperluxcore.GetOpenCLDeviceDescs()
-        if not any(devices.Get(name+'.type').GetString() == 'CUDA_GPU'
-                   for name in devices.GetAllUniqueSubNames('opencl.device')):
-            return False, 'DLSS requires an available NVIDIA RTX device'
-        return True, ''
+            return (), 'DLSS requires an updated renderer installation'
+        try:
+            devices = pysuperluxcore.GetOpenCLDeviceDescs()
+        except RuntimeError as error:
+            # The native call can fail before the driver can list its devices.
+            return (), _CUDA_ENUMERATION_FAILED + str(error)
+        count = len(devices.GetAllUniqueSubNames('opencl.device'))
+        # The renderer appends every cuDeviceGet(i) result in ordinal order,
+        # alongside descriptors for other APIs. Those aliases have no CUDA ordinal.
+        indices = tuple(i for i in range(count)
+                        if devices.Get(f'opencl.device.{i}.type').GetString() == 'CUDA_GPU')
+        return (indices, '') if indices else ((), CUDA_DEVICE_NOT_FOUND)
     except (RuntimeError, KeyError) as error:
-        return False, str(error)
+        return (), str(error)
 
 
-def producer_available(backend='CUDA'):
-    """Reuse hardware discovery briefly across viewport config comparisons.
-
-    Config conversion runs on every draw. Device enumeration can initialize
-    backend drivers, so repeating it there blocks the UI even with a running
-    render worker. Keep one result for one second, independent of SDK paths.
-    A changed native module/API invalidates it immediately; failures are also
-    retried after the short lifetime so device recovery remains observable.
-    """
-    if backend != 'CUDA':
-        return False, 'DLSS requires the NVIDIA CUDA backend; ordinary render active'
+def _cuda_indices():
+    # Viewport conversion runs on every draw. Cache native driver enumeration
+    # for a second, including failures, so delayed devices can recover.
     key = (pysuperluxcore, pysuperluxcore.GetPlatformDesc,
            pysuperluxcore.GetOpenCLDeviceDescs,
            getattr(pysuperluxcore, 'DenoisingImagePipeline', None))
-    cached = getattr(producer_available, '_discovery', None)
+    cached = getattr(_cuda_indices, '_discovery', None)
     if cached is not None and cached[0] == key and monotonic() < cached[1]:
         return cached[2]
-    result = _query_producer_available(backend)
-    producer_available._discovery = (key, monotonic() + 1., result)
+    result = _query_cuda_indices()
+    _cuda_indices._discovery = (key, monotonic() + 1., result)
     return result
 
 
-def configuration(library='', runtime='', preset='DEFAULT', render_mode='NATIVE'):
+def _selected_cuda_device(device_mask):
+    if device_mask and '1' not in device_mask:
+        return None, 'No CUDA GPU is enabled for the viewport'
+    indices, reason = _cuda_indices()
+    for ordinal, index in enumerate(indices):
+        if not device_mask or (index < len(device_mask) and device_mask[index] == '1'):
+            return ordinal, ''
+    return None, reason or CUDA_DEVICE_NOT_FOUND
+
+
+def producer_available(backend='CUDA', device_mask=''):
+    if backend != 'CUDA':
+        return False, 'DLSS requires the NVIDIA CUDA backend; ordinary render active'
+    ordinal, reason = _selected_cuda_device(device_mask)
+    return ordinal is not None, reason
+
+
+def configuration(library='', runtime='', preset='DEFAULT', render_mode='NATIVE', device_mask=''):
     """Resolve immutable paths without creating a CUDA/NGX context."""
     try:
         if not isinstance(preset, str) or preset not in DLSS_PRESETS:
             return None, 'Unknown DLSS model preset'
         if render_mode not in DLSS_RENDER_MODES:
             return None, 'Unknown DLSS render scale'
-        available, reason = producer_available()
-        if not available:
+        ordinal, reason = _selected_cuda_device(device_mask)
+        if ordinal is None:
             return None, reason
         if render_mode != 'NATIVE' and not getattr(
                 getattr(pysuperluxcore, 'DenoisingImagePipeline', object), 'supports_upscaling', lambda: False)():
@@ -130,6 +151,7 @@ def configuration(library='', runtime='', preset='DEFAULT', render_mode='NATIVE'
             else:
                 base = Path(os.environ.get('XDG_CACHE_HOME', Path.home()/'.cache'))
             cache = str(base/'SuperLuxCore/DLSS')
-        return DLSSViewportOptions(str(native), runtime, cache, preset=preset, render_mode=render_mode), ''
+        return DLSSViewportOptions(str(native), runtime, cache, preset=preset,
+                                   render_mode=render_mode, cuda_device=ordinal), ''
     except (DLSSUnavailable, RuntimeError, KeyError) as error:
         return None, str(error)
